@@ -135,9 +135,11 @@ jobs:
             etc/init.d/openclash etc/config/openclash usr/libexec/mihomo
           test -s "$rootfs_tmp/rootfs/etc/init.d/openclash"
           test -x "$rootfs_tmp/rootfs/usr/libexec/mihomo"
-          rootfs_mihomo_version="$("$rootfs_tmp/rootfs/usr/libexec/mihomo" -v 2>&1 | head -n 1)"
-          echo "Firmware rootfs Mihomo: $rootfs_mihomo_version"
-          grep -Fq "Mihomo Meta" <<< "$rootfs_mihomo_version"
+          # The target binary is linked against musl, so inspect it instead of running it on Ubuntu.
+          mihomo_file="$(file -b "$rootfs_tmp/rootfs/usr/libexec/mihomo")"
+          echo "Firmware rootfs Mihomo: $mihomo_file"
+          grep -Fq "ELF 64-bit LSB" <<< "$mihomo_file"
+          grep -Fq "x86-64" <<< "$mihomo_file"
           grep -Fq "option enable '0'" "$rootfs_tmp/rootfs/etc/config/openclash"
           rm -rf "$rootfs_tmp"
           trap - EXIT
@@ -145,7 +147,7 @@ jobs:
           {
             echo "Compiled from LEDE feeds at source commit $(git rev-parse HEAD):"
             grep -E '^(luci-app-openclash|mihomo) - ' "firmware/$prefix.manifest"
-            echo "Mihomo binary: $rootfs_mihomo_version"
+            echo "Mihomo binary: $mihomo_file"
             echo "Service script: /etc/init.d/openclash"
             echo "Default service state: disabled (enable after configuring a subscription)"
           } > firmware/openclash-info.txt

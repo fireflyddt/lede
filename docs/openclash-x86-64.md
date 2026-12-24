@@ -8,7 +8,7 @@
 1. 更新并安装 LEDE feeds；
 2. 选用 LEDE feeds 自带的 `luci-app-openclash` 与系统 `mihomo` 软件包；
 3. 编译 x86-64 generic 的 BIOS 与 UEFI 镜像；
-4. 校验软件包清单，并从最终 rootfs 中提取 OpenClash 启动脚本和 Mihomo 可执行文件做检查；
+4. 校验软件包清单，并从最终 rootfs 中提取 OpenClash 启动脚本和 Mihomo 可执行文件，检查权限及 x86-64 ELF 格式；
 5. 上传构建产物并创建 GitHub Release。
 
 ## 软件包来源

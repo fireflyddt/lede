@@ -1,0 +1,230 @@
+name: Build x86-64 LEDE with OpenClash
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - master
+    paths:
+      - .github/workflows/build-x86-64-openclash.yml
+      - .github/actions/prepare-build/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: x86-64-openclash-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build x86-64 LEDE with OpenClash
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # scripts/getver.sh counts commits from LEDE's base revision.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Prepare the runner
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison \
+            build-essential bzip2 ccache clang cmake cpio curl device-tree-compiler \
+            fastjar file flex g++-multilib gawk gcc-multilib gettext genisoimage \
+            git gperf help2man intltool jq libc6-dev-i386 libelf-dev libfuse-dev \
+            libglib2.0-dev libgmp-dev libltdl-dev libmpc-dev libmpfr-dev \
+            libncurses-dev libnsl-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool llvm ninja-build p7zip-full patch pkgconf python3 python3-dev \
+            python3-pyelftools python3-setuptools qemu-utils rsync scons \
+            squashfs-tools subversion swig texinfo uglifyjs unzip wget xmlto xxd \
+            xz-utils zlib1g-dev zstd
+          sudo apt-get clean
+          df -h .
+
+      - name: Update and install LEDE feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Configure x86-64 generic with OpenClash
+        run: |
+          options=(
+            CONFIG_TARGET_x86=y
+            CONFIG_TARGET_x86_64=y
+            CONFIG_TARGET_x86_64_DEVICE_generic=y
+            CONFIG_GRUB_IMAGES=y
+            CONFIG_GRUB_EFI_IMAGES=y
+            CONFIG_TARGET_IMAGES_GZIP=y
+            CONFIG_TARGET_ROOTFS_SQUASHFS=y
+            CONFIG_JSON_OVERVIEW_IMAGE_INFO=y
+            CONFIG_USE_APK=y
+            CONFIG_LUCI_LANG_zh_Hans=y
+            CONFIG_PACKAGE_default-settings=y
+            CONFIG_PACKAGE_autocore-x86=y
+            CONFIG_PACKAGE_luci-i18n-base-zh-cn=y
+            CONFIG_PACKAGE_luci-app-package-manager=y
+            CONFIG_PACKAGE_luci-i18n-package-manager-zh-cn=y
+            CONFIG_PACKAGE_luci-app-openclash=y
+            CONFIG_PACKAGE_mihomo=y
+            CONFIG_PACKAGE_kmod-tun=y
+            CONFIG_PACKAGE_kmod-inet-diag=y
+            CONFIG_PACKAGE_kmod-nft-tproxy=y
+            CONFIG_PACKAGE_dnsmasq-full=y
+            CONFIG_PACKAGE_bash=y
+            CONFIG_PACKAGE_curl=y
+            CONFIG_PACKAGE_ca-bundle=y
+            CONFIG_PACKAGE_ip-full=y
+            CONFIG_PACKAGE_ruby=y
+            CONFIG_PACKAGE_ruby-yaml=y
+            CONFIG_PACKAGE_unzip=y
+            CONFIG_PACKAGE_luci-compat=y
+          )
+          printf '%s\n' "${options[@]}" > .config
+          make defconfig
+          for option in "${options[@]}"; do
+            grep -Fx "$option" .config
+          done
+
+          # Set the factory default while preserving users' saved language on upgrade.
+          sed -i -E 's/^([[:space:]]*option[[:space:]]+lang[[:space:]]+).*/\1zh_cn/' \
+            feeds/luci/modules/luci-base/root/etc/config/luci
+
+      - name: Cache source downloads
+        uses: actions/cache@v6
+        with:
+          path: dl
+          key: lede-x86-64-openclash-downloads-${{ github.sha }}
+          restore-keys: lede-x86-64-openclash-downloads-
+
+      - name: Prepare build tools and download sources
+        uses: ./.github/actions/prepare-build
+
+      - name: Build firmware
+        run: make -j24 -l"$(($(nproc) + 2))" || make -j1 V=s
+
+      - name: Verify OpenClash in images and collect release assets
+        run: |
+          set -euo pipefail
+          images=bin/targets/x86/64
+          (cd "$images" && sha256sum -c sha256sums)
+          prefix=$(jq -er 'select(.target == "x86/64") | .profiles.generic.image_prefix' "$images/profiles.json")
+
+          mkdir -p firmware
+          cp "$images"/{profiles.json,config.buildinfo,feeds.buildinfo,version.buildinfo} firmware/
+          cp "$images/$prefix.manifest" "$images/$prefix-kernel.bin" firmware/
+
+          for package in \
+            luci-app-openclash mihomo kmod-tun kmod-inet-diag kmod-nft-tproxy \
+            dnsmasq-full bash curl ca-bundle ip-full ruby ruby-yaml unzip luci-compat; do
+            grep -q "^${package} - " "firmware/$prefix.manifest"
+          done
+
+          rootfs_tmp="$(mktemp -d)"
+          trap 'rm -rf "$rootfs_tmp"' EXIT
+          gzip -dc "$images/$prefix-squashfs-rootfs.img.gz" > "$rootfs_tmp/rootfs.img"
+          unsquashfs -no-progress -d "$rootfs_tmp/rootfs" "$rootfs_tmp/rootfs.img" \
+            etc/init.d/openclash etc/config/openclash usr/libexec/mihomo
+          test -s "$rootfs_tmp/rootfs/etc/init.d/openclash"
+          test -x "$rootfs_tmp/rootfs/usr/libexec/mihomo"
+          rootfs_mihomo_version="$("$rootfs_tmp/rootfs/usr/libexec/mihomo" -v 2>&1 | head -n 1)"
+          echo "Firmware rootfs Mihomo: $rootfs_mihomo_version"
+          grep -Fq "Mihomo Meta" <<< "$rootfs_mihomo_version"
+          grep -Fq "option enable '0'" "$rootfs_tmp/rootfs/etc/config/openclash"
+          rm -rf "$rootfs_tmp"
+          trap - EXIT
+
+          {
+            echo "Compiled from LEDE feeds at source commit $(git rev-parse HEAD):"
+            grep -E '^(luci-app-openclash|mihomo) - ' "firmware/$prefix.manifest"
+            echo "Mihomo binary: $rootfs_mihomo_version"
+            echo "Service script: /etc/init.d/openclash"
+            echo "Default service state: disabled (enable after configuring a subscription)"
+          } > firmware/openclash-info.txt
+
+          git rev-parse HEAD > firmware/source-revision.txt
+          jq -r '.profiles.generic.images[].name' "$images/profiles.json" |
+            while read -r name; do cp "$images/$name" firmware/; done
+          cd firmware
+          jq -r '.profiles.generic.images[] | "\(.sha256)  \(.name)"' profiles.json | sha256sum -c -
+          for type in combined combined-efi rootfs; do
+            test -s "$prefix-squashfs-$type.img.gz"
+          done
+          sha256sum ./* > ../sha256sums
+          mv ../sha256sums .
+          echo "Verified x86-64 BIOS/UEFI images with OpenClash and Mihomo built from LEDE feeds." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Stage verified release assets
+        uses: actions/upload-artifact@v7
+        with:
+          name: lede-x86-64-openclash
+          path: firmware/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
+
+      - name: Upload build diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: x86-64-openclash-diagnostics-${{ github.run_number }}.${{ github.run_attempt }}
+          path: |
+            .config
+            logs/
+          include-hidden-files: true
+          if-no-files-found: warn
+
+  release:
+    name: Publish x86-64 LEDE with OpenClash
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: lede-x86-64-openclash
+          path: firmware
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TZ: Asia/Shanghai
+        run: |
+          cd firmware
+          sha256sum -c sha256sums
+          test "$(cat source-revision.txt)" = "$GITHUB_SHA"
+          version="$(date +%Y.%m.%d)-$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT"
+          cat > "$RUNNER_TEMP/notes.md" <<EOF
+          LEDE x86-64 generic 固件，已通过 LEDE feeds 编入 OpenClash 服务及系统 Mihomo 内核。
+
+          - 源码提交：${GITHUB_SHA}
+          - 软件包版本见附件中的 \`openclash-info.txt\` 与软件包清单
+          - OpenClash 已适配系统 Mihomo，无需首次联网下载内核
+          - 默认语言：简体中文
+          - 默认管理地址：http://192.168.1.1，密码 password（首次登录后请修改）
+
+          ## 刷机文件
+
+          - UEFI 启动：使用 \`*-squashfs-combined-efi.img.gz\`
+          - Legacy BIOS 启动：使用 \`*-squashfs-combined.img.gz\`
+          - 刷机前请备份现有配置；首次刷入建议不要保留旧配置。
+
+          ## 启用 OpenClash
+
+          OpenClash 的服务、LuCI 页面、依赖和内核已经内置，但服务默认保持停用，避免未配置订阅时接管网络。
+          登录 LuCI 后进入「服务 → OpenClash」，导入或添加订阅/配置文件，再启用并启动 OpenClash。
+          详细说明见仓库 docs/openclash-x86-64.md。
+          EOF
+          gh release create "x86-64-openclash-$version" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "LEDE x86-64 OpenClash $version" \
+            --notes-file "$RUNNER_TEMP/notes.md" ./*

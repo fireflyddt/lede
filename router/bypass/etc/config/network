@@ -1,0 +1,21 @@
+# Bypass-router defaults for this repository's x86-64 build.
+# The LAN bridge obtains its address, gateway, and DNS servers from the main
+# router's DHCP server. There is no fixed management address and no WAN.
+
+config interface 'loopback'
+	option device 'lo'
+	option proto 'static'
+	option ipaddr '127.0.0.1'
+	option netmask '255.0.0.0'
+
+config globals 'globals'
+	option ula_prefix 'auto'
+
+config device
+	option name 'br-lan'
+	option type 'bridge'
+	list ports 'eth0'
+
+config interface 'lan'
+	option device 'br-lan'
+	option proto 'dhcp'

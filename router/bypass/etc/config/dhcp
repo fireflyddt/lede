@@ -1,0 +1,44 @@
+# Bypass-router defaults for this repository's x86-64 build.
+# Keep DNS available to LuCI/OpenClash, but do not offer DHCP or router
+# advertisements on the LAN. Clients must continue to use the main router for
+# DHCP unless they explicitly select this device as their gateway or DNS server.
+
+config dnsmasq
+	option domainneeded	1
+	option boguspriv	1
+	option filterwin2k	0
+	option localise_queries	1
+	option rebind_protection 1
+	option rebind_localhost 1
+	option local	'/lan/'
+	option domain	'lan'
+	option expandhosts	1
+	option nonegcache	0
+	option cachesize	8192
+	option authoritative	1
+	option readethers	1
+	option leasefile	'/tmp/dhcp.leases'
+	option resolvfile	'/tmp/resolv.conf.d/resolv.conf.auto'
+	option nonwildcard	1
+	option localservice	1
+	option ednspacket_max	1232
+	option filter_aaaa	0
+	option filter_a		0
+
+config dhcp 'lan'
+	option interface 'lan'
+	option start '100'
+	option limit '150'
+	option leasetime '12h'
+	option ignore '1'
+	option dhcpv4 'disabled'
+	option dhcpv6 'disabled'
+	option ra 'disabled'
+
+config odhcpd 'odhcpd'
+	option maindhcp '0'
+	option leasefile '/tmp/odhcpd.leases'
+	option leasetrigger '/usr/sbin/odhcpd-update'
+	option loglevel '4'
+	option piodir '/tmp/odhcpd-piodir'
+	option hostsdir '/tmp/hosts'

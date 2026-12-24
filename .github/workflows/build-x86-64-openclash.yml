@@ -8,6 +8,7 @@ on:
     paths:
       - .github/workflows/build-x86-64-openclash.yml
       - .github/actions/prepare-build/**
+      - router/**
 
 permissions:
   contents: read
@@ -22,9 +23,19 @@ defaults:
 
 jobs:
   build:
-    name: Build x86-64 LEDE with OpenClash
+    name: Build ${{ matrix.variant }} x86-64 LEDE with OpenClash
     runs-on: ubuntu-24.04
     timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: stock
+            description: 原版（固定 LAN 地址 192.168.1.1）
+          - variant: bypass
+            description: 旁路由（LAN 通过主路由 DHCP 获取地址）
+    env:
+      VARIANT: ${{ matrix.variant }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -55,7 +66,7 @@ jobs:
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
-      - name: Configure x86-64 generic with OpenClash
+      - name: Configure ${{ matrix.variant }} x86-64 generic with OpenClash
         run: |
           options=(
             CONFIG_TARGET_x86=y
@@ -98,12 +109,22 @@ jobs:
           sed -i -E 's/^([[:space:]]*option[[:space:]]+lang[[:space:]]+).*/\1zh_cn/' \
             feeds/luci/modules/luci-base/root/etc/config/luci
 
+          # The stock image keeps LEDE's original LAN defaults. Only the bypass
+          # image gets the DHCP-client network and DNS-only DHCP config.
+          if [[ "$VARIANT" == bypass ]]; then
+            mkdir -p files
+            cp -a router/bypass/. files/
+            test -s files/etc/config/network
+            test -s files/etc/config/dhcp
+            find files -type f -print
+          fi
+
       - name: Cache source downloads
         uses: actions/cache@v6
         with:
           path: dl
-          key: lede-x86-64-openclash-downloads-${{ github.sha }}
-          restore-keys: lede-x86-64-openclash-downloads-
+          key: lede-x86-64-openclash-downloads-${{ matrix.variant }}-${{ github.sha }}
+          restore-keys: lede-x86-64-openclash-downloads-${{ matrix.variant }}-
 
       - name: Prepare build tools and download sources
         uses: ./.github/actions/prepare-build
@@ -111,9 +132,13 @@ jobs:
       - name: Build firmware
         run: make -j24 -l"$(($(nproc) + 2))" || make -j1 V=s
 
-      - name: Verify OpenClash in images and collect release assets
+      - name: Verify ${{ matrix.variant }} images and collect release assets
         run: |
           set -euo pipefail
+          case "$VARIANT" in
+            stock|bypass) ;;
+            *) echo "Unknown firmware variant: $VARIANT" >&2; exit 1 ;;
+          esac
           images=bin/targets/x86/64
           (cd "$images" && sha256sum -c sha256sums)
           prefix=$(jq -er 'select(.target == "x86/64") | .profiles.generic.image_prefix' "$images/profiles.json")
@@ -131,8 +156,12 @@ jobs:
           rootfs_tmp="$(mktemp -d)"
           trap 'rm -rf "$rootfs_tmp"' EXIT
           gzip -dc "$images/$prefix-squashfs-rootfs.img.gz" > "$rootfs_tmp/rootfs.img"
+          extract=(etc/init.d/openclash etc/config/openclash usr/libexec/mihomo)
+          if [[ "$VARIANT" == bypass ]]; then
+            extract+=(etc/config/network etc/config/dhcp etc/config/firewall)
+          fi
           unsquashfs -no-progress -d "$rootfs_tmp/rootfs" "$rootfs_tmp/rootfs.img" \
-            etc/init.d/openclash etc/config/openclash usr/libexec/mihomo
+            "${extract[@]}"
           test -s "$rootfs_tmp/rootfs/etc/init.d/openclash"
           test -x "$rootfs_tmp/rootfs/usr/libexec/mihomo"
           # The target binary is linked against musl, so inspect it instead of running it on Ubuntu.
@@ -141,15 +170,22 @@ jobs:
           grep -Fq "ELF 64-bit LSB" <<< "$mihomo_file"
           grep -Fq "x86-64" <<< "$mihomo_file"
           grep -Fq "option enable '0'" "$rootfs_tmp/rootfs/etc/config/openclash"
+          if [[ "$VARIANT" == bypass ]]; then
+            python3 router/verify_bypass_rootfs.py "$rootfs_tmp/rootfs"
+          fi
           rm -rf "$rootfs_tmp"
           trap - EXIT
 
           {
             echo "Compiled from LEDE feeds at source commit $(git rev-parse HEAD):"
+            echo "Firmware variant: $VARIANT"
             grep -E '^(luci-app-openclash|mihomo) - ' "firmware/$prefix.manifest"
             echo "Mihomo binary: $mihomo_file"
             echo "Service script: /etc/init.d/openclash"
             echo "Default service state: disabled (enable after configuring a subscription)"
+            if [[ "$VARIANT" == bypass ]]; then
+              echo "Network: LAN DHCP client on eth0; fixed address absent; DHCPv4/DHCPv6/RA server disabled"
+            fi
           } > firmware/openclash-info.txt
 
           git rev-parse HEAD > firmware/source-revision.txt
@@ -162,12 +198,12 @@ jobs:
           done
           sha256sum ./* > ../sha256sums
           mv ../sha256sums .
-          echo "Verified x86-64 BIOS/UEFI images with OpenClash and Mihomo built from LEDE feeds." >> "$GITHUB_STEP_SUMMARY"
+          echo "Verified ${VARIANT} x86-64 BIOS/UEFI images with OpenClash and Mihomo built from LEDE feeds." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Stage verified release assets
         uses: actions/upload-artifact@v7
         with:
-          name: lede-x86-64-openclash
+          name: lede-x86-64-openclash-${{ matrix.variant }}
           path: firmware/
           if-no-files-found: error
           overwrite: true
@@ -177,7 +213,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: x86-64-openclash-diagnostics-${{ github.run_number }}.${{ github.run_attempt }}
+          name: x86-64-openclash-${{ matrix.variant }}-diagnostics-${{ github.run_number }}.${{ github.run_attempt }}
           path: |
             .config
             logs/
@@ -185,7 +221,7 @@ jobs:
           if-no-files-found: warn
 
   release:
-    name: Publish x86-64 LEDE with OpenClash
+    name: Publish stock and bypass x86-64 LEDE with OpenClash
     needs: build
     runs-on: ubuntu-24.04
     permissions:
@@ -193,40 +229,113 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: lede-x86-64-openclash
-          path: firmware
+          name: lede-x86-64-openclash-stock
+          path: artifacts/stock
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: lede-x86-64-openclash-bypass
+          path: artifacts/bypass
+
+      - name: Verify and stage both firmware variants
+        run: |
+          set -euo pipefail
+          rm -rf release
+          mkdir release
+
+          for variant in stock bypass; do
+            src="artifacts/$variant"
+            (cd "$src" && sha256sum -c sha256sums)
+            test "$(cat "$src/source-revision.txt")" = "$GITHUB_SHA"
+            for file in "$src"/*; do
+              name="${file##*/}"
+              case "$name" in
+                # Each artifact's checksums and profiles refer to its original
+                # names. Release assets are prefixed per variant and get one
+                # combined checksum file below.
+                sha256sums|profiles.json|lede-toolchain-*.tar.zst) continue ;;
+              esac
+              cp "$file" "release/${variant}-${name}"
+            done
+            jq --arg prefix "${variant}-" '
+              .profiles.generic.image_prefix |= ($prefix + .)
+              | .profiles.generic.images |= map(.name |= ($prefix + .))
+            ' "$src/profiles.json" > "release/${variant}-profiles.json"
+          done
+
+          # A restored toolchain is not staged again by prepare-build. If one
+          # was rebuilt for this run, keep one unprefixed copy for future builds
+          # to discover (the filename and checksum are the lookup key).
+          shopt -s nullglob
+          toolchains=(artifacts/*/lede-toolchain-*.tar.zst)
+          if ((${#toolchains[@]})); then
+            cp "${toolchains[0]}" release/
+          fi
+
+          cd release
+          for file in \
+            stock-*-squashfs-combined-efi.img.gz stock-*-squashfs-combined.img.gz \
+            bypass-*-squashfs-combined-efi.img.gz bypass-*-squashfs-combined.img.gz; do
+            test -s "$file"
+          done
+          sha256sum ./* > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          echo "Staged release assets:" >> "$GITHUB_STEP_SUMMARY"
+          ls -lh >> "$GITHUB_STEP_SUMMARY"
 
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           TZ: Asia/Shanghai
         run: |
-          cd firmware
-          sha256sum -c sha256sums
-          test "$(cat source-revision.txt)" = "$GITHUB_SHA"
+          cd release
+          sha256sum -c SHA256SUMS
           version="$(date +%Y.%m.%d)-$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT"
           cat > "$RUNNER_TEMP/notes.md" <<EOF
-          LEDE x86-64 generic 固件，已通过 LEDE feeds 编入 OpenClash 服务及系统 Mihomo 内核。
+          LEDE x86-64 generic 固件，通过 LEDE feeds 编入 OpenClash 服务和系统 Mihomo 内核。
+          同一轮构建同时发布「原版」和「旁路由」两套固件，均提供 UEFI 与 Legacy BIOS 镜像。
 
           - 源码提交：${GITHUB_SHA}
-          - 软件包版本见附件中的 \`openclash-info.txt\` 与软件包清单
+          - 软件包版本见各自的 \`stock-openclash-info.txt\`、\`bypass-openclash-info.txt\` 与 manifest
           - OpenClash 已适配系统 Mihomo，无需首次联网下载内核
           - 默认语言：简体中文
-          - 默认管理地址：http://192.168.1.1，密码 password（首次登录后请修改）
+          - 下载后用同目录的 \`SHA256SUMS\` 校验文件（\`sha256sum -c SHA256SUMS\`）
+
+          ## 原版（文件名以 stock- 开头）
+
+          保持 LEDE 默认网络：LAN 固定为 \`192.168.1.1/24\`，由设备自己提供 LAN DHCP 服务，默认密码 \`password\`。
+          适合作为主路由，或需要传统静态管理地址的场景。
+
+          ## 旁路由（文件名以 bypass- 开头）
+
+          默认把 LAN（\`br-lan\`，只包含默认 LAN 口 \`eth0\`）设为 DHCP 客户端，由主路由分配 IPv4 地址、网关和 DNS，不再写死 IP 或 192.168.1.1。
+          同时关闭 LAN 上的 DHCPv4、DHCPv6 和 RA 服务并移除 WAN/WAN6 接口，避免和主路由的 DHCP 服务冲突。
+
+          使用方法：
+
+          1. 将主路由的 LAN 口用网线接到软路由的第一个网口（\`eth0\`），软路由其余网口默认不启用；只接一根线以免形成二层环路。
+          2. 等待软路由取得租约，在主路由的 DHCP 客户端/租约列表中查找主机名 \`LEDE\`（或该网口 MAC 地址）对应的新 IP，这就是旁路由的 LuCI 地址。
+          3. 浏览器访问 \`http://<主路由分配的 IP>\`，默认账号 root、密码 \`password\`，首次登录后立刻修改密码。
+          4. 如需让主路由下的设备经旁路由代理，需在设备或主路由中把网关/DNS 指向旁路由地址；仅插线不会改变原主路由的 DHCP 下发。
+
+          > 旁路由的地址由主路由租约决定，因此不同网段、不同时间可能变化；可在主路由器中为旁路由网卡 MAC 设置静态 DHCP 租约，地址会更稳定。
 
           ## 刷机文件
 
-          - UEFI 启动：使用 \`*-squashfs-combined-efi.img.gz\`
-          - Legacy BIOS 启动：使用 \`*-squashfs-combined.img.gz\`
-          - 刷机前请备份现有配置；首次刷入建议不要保留旧配置。
+          - 原版 UEFI：\`stock-*-squashfs-combined-efi.img.gz\`
+          - 原版 Legacy BIOS：\`stock-*-squashfs-combined.img.gz\`
+          - 旁路由 UEFI：\`bypass-*-squashfs-combined-efi.img.gz\`
+          - 旁路由 Legacy BIOS：\`bypass-*-squashfs-combined.img.gz\`
+          - 刷机前请备份现有配置；从其他系统或另一套网络配置切换时不要保留旧配置，避免旧的 LAN 设置覆盖 DHCP 默认值。
 
           ## 启用 OpenClash
 
-          OpenClash 的服务、LuCI 页面、依赖和内核已经内置，但服务默认保持停用，避免未配置订阅时接管网络。
+          两套固件都内置 OpenClash 服务、LuCI 页面、依赖和内核，但服务默认保持停用，避免未配置订阅时接管网络。
           登录 LuCI 后进入「服务 → OpenClash」，导入或添加订阅/配置文件，再启用并启动 OpenClash。
-          详细说明见仓库 docs/openclash-x86-64.md。
+          旁路由通常还需按实际网络选择运行模式并确认 DNS、防火墙和主路由网关/DNS 的指向；详细说明见仓库的 docs/openclash-x86-64.md。
+          文档地址：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/blob/${GITHUB_SHA}/docs/openclash-x86-64.md
           EOF
           gh release create "x86-64-openclash-$version" \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "LEDE x86-64 OpenClash $version" \
+            --title "LEDE x86-64 OpenClash 原版 + 旁路由 $version" \
             --notes-file "$RUNNER_TEMP/notes.md" ./*
